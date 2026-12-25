@@ -41,7 +41,17 @@ Environment=PYTHONUNBUFFERED=1
 # as the app-hang guard, unchanged; big uploads from the phone use the
 # resumable tus endpoint in short chunks, so no timeout anywhere needs
 # raising for them.
-ExecStart=/usr/data/a2contracts/backend/.venv/bin/gunicorn config.wsgi:application --bind 127.0.0.1:8000 --workers 5 --worker-class gthread --threads 4 --timeout 120
+#
+# Workers x threads per server (2026-12-25): 5 x 4 unless the server's own
+# ~/.config/a2contracts-gunicorn.env says otherwise. Python threads share
+# one core per process, so on a server whose cores are slow (the SSD Nodes
+# cloud server, ~3x slower per core than home) more processes and fewer
+# threads use all 8 cores at once:
+#   GUNICORN_CMD_ARGS=--workers 8 --threads 3
+# They are not on the ExecStart line, which would win over that file.
+Environment="GUNICORN_CMD_ARGS=--workers 5 --threads 4"
+EnvironmentFile=-%h/.config/a2contracts-gunicorn.env
+ExecStart=/usr/data/a2contracts/backend/.venv/bin/gunicorn config.wsgi:application --bind 127.0.0.1:8000 --worker-class gthread --timeout 120
 Restart=on-failure
 RestartSec=2
 

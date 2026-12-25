@@ -432,6 +432,12 @@ step_units() {
 		bi-inventory-daily-tasks.service bi-inventory-daily-tasks.timer; do
 		install -o "$DEPLOY_USER" -g "$DEPLOY_USER" -m 644 "$KIT/files/bi-inventory/$f" "$dir/$f"
 	done
+	# One gunicorn process per core, 3 threads each (the unit's 5 x 4 is
+	# home's): Python threads share a core per process.
+	if [ ! -s "$home/.config/a2contracts-gunicorn.env" ]; then
+		echo "GUNICORN_CMD_ARGS=--workers $(nproc) --threads 3" >"$home/.config/a2contracts-gunicorn.env"
+		chown "$DEPLOY_USER:$DEPLOY_USER" "$home/.config/a2contracts-gunicorn.env"
+	fi
 	user_systemctl daemon-reload
 	# Enabled now, started by the first deploy (it restarts them). The
 	# timers go on too: until the code is there a run just fails and the
