@@ -414,9 +414,11 @@ step_units() {
 	done
 	user_systemctl daemon-reload
 	# Enabled now, started by the first deploy (it restarts them). The
-	# timers wait for `finish`: before the code is there they would fail.
+	# timers go on too: until the code is there a run just fails and the
+	# next one tries again, so no second pass is needed for them.
 	# BI's gunicorn and MCP run only on the primary: a2-switch turns them on.
 	user_systemctl enable a2contracts-gunicorn a2contracts-celery-worker a2contracts-celery-beat a2contracts-mcp >/dev/null 2>&1
+	user_systemctl enable --now a2contracts-daily-tasks.timer bi-inventory-hourly-tasks.timer bi-inventory-daily-tasks.timer >/dev/null 2>&1
 	info 'A2 Contracts: gunicorn, Celery worker, Celery Beat (empty schedule on a standby), MCP -- enabled'
 	info "BI Inventory: units installed; gunicorn and MCP stay off on a standby"
 }
@@ -432,8 +434,8 @@ next_steps() {
 	   2. bi-inventory: the same, its own DEPLOYMENT_HOST.
 	   3. Re-run the latest deploy in both (Actions > the last run > Re-run all jobs).
 	      On this server A2 Contracts skips migrate (standby) and starts its services.
-	   4. Then run the same command here again: it finishes and checks.
-	      $COMMAND
+	   That's all: the deploys start the services. To check everything
+	   afterwards, run the same command again (it only checks then).
 	EOF
 }
 

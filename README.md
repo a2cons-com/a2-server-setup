@@ -55,14 +55,14 @@ missing; fix it and run the same command again: done steps are skipped.
 In **both** repos (a2cons-contracts and bi-inventory): Settings > Secrets
 and variables > Actions > Variables > `DEPLOYMENT_HOST`, add `,<IP>` (with
 `:<port>` if this server's SSH port isn't the `DEPLOYMENT_PORT` secret),
-then re-run the latest deploy.
+then re-run the latest deploy. Nothing else to run here.
 
-## 4. Run the same command again
+## 4. Done
 
-It sees the code is there, turns on the timers and checks everything:
-services, the standby's lag, the site answering locally,
-`check_required_settings`, `transition_check` and `a2-switch status`.
-After that the command only checks.
+The deploys start the services (the timers are already on). Running the
+same command again any time only checks: services, the standby's lag, the
+site answering locally, `check_required_settings`, `transition_check` and
+`a2-switch status`.
 
 Switching the primary later: `a2-switch` (a2cons-contracts
 `deploy/README.md` 7h).
