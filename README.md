@@ -29,7 +29,7 @@ Everything is the same as on home unless marked.
 | `a2contracts-secrets/` | the files in home's `/usr/data/a2contracts/.secrets/` (APNs `.p8`, Firebase `.json`, VAPID `private_key.pem`) |
 | `bi-inventory.env` | BI Inventory's `backend/.env` from home, unchanged |
 | `bi-inventory-secrets/` | leave it out: BI's `.p8` comes from `a2contracts-secrets/`; only for a key file BI alone would have |
-| `a2contracts-worker.env` | `A2_WORKER_TOKEN=<token>`: this server's own heavy-job worker. Make the token on the primary (home), as the app user: `cd /usr/data/a2contracts/backend && .venv/bin/python manage.py create_worker_token <SERVER_NAME>` |
+| `a2contracts-worker.env` | `A2_WORKER_TOKEN=<token>` and `A2_WORKER_PROCESSES=4` (jobs at a time; 4 fits a 32 GB server): this server's own heavy-job worker. Change the number later in `~ssh-deploy/.config/a2contracts-worker.env` and restart `a2contracts-worker`. Make the token on the primary (home), as the app user: `cd /usr/data/a2contracts/backend && .venv/bin/python manage.py create_worker_token <SERVER_NAME>` |
 | `pgbackrest.conf` | home's `/etc/pgbackrest/pgbackrest.conf`, byte for byte |
 | `cloudflare-a2cons.ini` | home's `/etc/letsencrypt/cloudflare-a2cons.ini` |
 | `cloudflare-busterinn.ini` | home's `/etc/letsencrypt/cloudflare-busterinn.ini` |
