@@ -3,7 +3,7 @@
 Sets up a fresh **Ubuntu 26.04** server as the **standby** for A2 Contracts
 and BI Inventory: the same layout as home, its Postgres following home's
 (pgBackRest, from the bucket), ready for `a2-switch` to move the primary
-there. One command, run as root on the new server:
+there. One command, run with sudo from your own account on the new server:
 
 ```sh
 sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/a2cons-com/a2-server-setup/main/install.sh)"
@@ -15,9 +15,12 @@ apps' code is never cloned: it arrives through each app's GitHub deploy.
 
 ## 1. The secrets folder (from the password manager)
 
-Copy this folder to the server as `/root/a2-secrets` (for example
-`scp -r a2-secrets root@<IP>:/root/`). Everything is the same as on home
-unless marked.
+Copy this folder to your own home folder on the server as `~/a2-secrets`
+(for example `scp -r a2-secrets <you>@<IP>:`, then `chmod 700 ~/a2-secrets`).
+The script, run with sudo, reads it from there (`sudo A2_SECRETS=<folder>`
+for another place). Delete it once the server is set up: everything in it
+is then in place on the server, and the password manager has the copy.
+Everything is the same as on home unless marked.
 
 | File | What |
 |---|---|
@@ -25,12 +28,11 @@ unless marked.
 | `a2contracts.env` | A2 Contracts' `backend/.env` from home, with **`SERVER_ROLE=standby`** |
 | `a2contracts-secrets/` | the files in home's `/usr/data/a2contracts/.secrets/` (APNs `.p8`, Firebase `.json`, VAPID `private_key.pem`) |
 | `bi-inventory.env` | BI Inventory's `backend/.env` from home, unchanged |
-| `bi-inventory-secrets/` | only if BI's `APNS_KEY_PATH` file isn't one of the above |
+| `bi-inventory-secrets/` | leave it out: BI's `.p8` comes from `a2contracts-secrets/`; only for a key file BI alone would have |
 | `pgbackrest.conf` | home's `/etc/pgbackrest/pgbackrest.conf`, byte for byte |
 | `cloudflare-a2cons.ini` | home's `/etc/letsencrypt/cloudflare-a2cons.ini` |
 | `cloudflare-busterinn.ini` | home's `/etc/letsencrypt/cloudflare-busterinn.ini` |
 | `deploy_authorized_keys` | the deploy user's `~/.ssh/authorized_keys` from home (GitHub's deploy key) |
-| `admin_authorized_keys` | optional: your own public key(s), added for root |
 
 ## 2. Run it
 

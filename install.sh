@@ -8,8 +8,8 @@
 # Run it again after the deploys: it sees the code is there and finishes
 # (timers, checks). Run it any time after that: it only checks.
 #
-# Secrets come from /root/a2-secrets (or A2_SECRETS=<folder>), copied over
-# by you; see README.md. This repo is public and holds no secrets. The
+# Secrets come from ~/a2-secrets of the user running sudo (or
+# A2_SECRETS=<folder>), copied over by you; see README.md. This repo is public and holds no secrets. The
 # files it installs (units, Apache sites, a2-switch) are copies of the
 # apps' deploy/ folders, fetched from this repo with curl. The app code
 # arrives only through each app's GitHub deploy, never by a clone.
@@ -22,7 +22,9 @@
 set -euo pipefail
 
 MODE="${1:-auto}"
-SECRETS="${A2_SECRETS:-/root/a2-secrets}"
+# The secrets folder: ~/a2-secrets of whoever ran sudo, or A2_SECRETS.
+SUDO_HOME=$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)
+SECRETS="${A2_SECRETS:-${SUDO_HOME:-/root}/a2-secrets}"
 REPO_TARBALL=https://codeload.github.com/a2cons-com/a2-server-setup/tar.gz/refs/heads/main
 ULTRAHDR_TARBALL=https://codeload.github.com/google/libultrahdr/tar.gz/refs/tags/v2.0.2
 COMMAND='sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/a2cons-com/a2-server-setup/main/install.sh)"'
@@ -53,7 +55,7 @@ fetch_files() {
 # --- settings ------------------------------------------------------------------
 
 load_settings() {
-	[ -d "$SECRETS" ] || die "no secrets folder at $SECRETS: copy yours there first (README.md), or run with A2_SECRETS=<folder>"
+	[ -d "$SECRETS" ] || die "no secrets folder at $SECRETS: copy yours there first (README.md), or run with sudo A2_SECRETS=<folder>"
 	SECRETS=$(cd "$SECRETS" && pwd)
 	[ -f "$SECRETS/server.conf" ] || die "$SECRETS/server.conf is missing (README.md lists what goes in the folder)"
 	# shellcheck disable=SC1091
@@ -90,7 +92,7 @@ manage() { # manage <app root> <args...>
 
 preflight() {
 	say 'Checking before changing anything'
-	[ "$(id -u)" = 0 ] || die 'run it as root'
+	[ "$(id -u)" = 0 ] || die 'run it with sudo'
 	. /etc/os-release
 	[ "${ID:-}" = ubuntu ] && [ "${VERSION_ID:-}" = 26.04 ] || die "this is ${PRETTY_NAME:-unknown}; the script is for Ubuntu 26.04 (same as home)"
 	[ "$(uname -m)" = x86_64 ] || die "this is $(uname -m); the standby needs the same CPU type as home (x86_64)"
@@ -210,14 +212,6 @@ step_user() {
 	for i in $(seq 1 20); do [ -S "/run/user/$uid/bus" ] && break; sleep 1; done
 	[ -S "/run/user/$uid/bus" ] || die "the user session for $DEPLOY_USER did not start (loginctl user-status $DEPLOY_USER)"
 	info "uid $uid, key installed, lingering"
-	if [ -s "$SECRETS/admin_authorized_keys" ]; then
-		install -d -m 700 /root/.ssh
-		touch /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys
-		while IFS= read -r key; do
-			[ -n "$key" ] && ! grep -qxF "$key" /root/.ssh/authorized_keys && echo "$key" >>/root/.ssh/authorized_keys
-		done <"$SECRETS/admin_authorized_keys"
-		info 'your own key added for root'
-	fi
 }
 
 step_firewall() {
@@ -492,7 +486,7 @@ deployed() { [ -f $A2/backend/manage.py ] && [ -x $A2/backend/.venv/bin/python ]
 user_timers_on() { user_systemctl is-enabled --quiet a2contracts-daily-tasks.timer; }
 
 if [ "$MODE" = auto ]; then
-	[ "$(id -u)" = 0 ] || die 'run it as root (sudo)'
+	[ "$(id -u)" = 0 ] || die 'run it with sudo'
 	load_settings
 	if ! deployed; then MODE=setup
 	elif ! user_timers_on 2>/dev/null; then MODE=finish
@@ -519,8 +513,8 @@ case "$MODE" in
 		step_ultrahdr
 		next_steps
 		;;
-	finish) [ "$(id -u)" = 0 ] || die 'run it as root'; load_settings; finish ;;
-	check)  [ "$(id -u)" = 0 ] || die 'run it as root'; load_settings; check ;;
+	finish) [ "$(id -u)" = 0 ] || die 'run it with sudo'; load_settings; finish ;;
+	check)  [ "$(id -u)" = 0 ] || die 'run it with sudo'; load_settings; check ;;
 	*) usage ;;
 esac
 exit 0
