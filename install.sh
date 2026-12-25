@@ -293,17 +293,25 @@ step_postgres_standby() {
 	install -d -m 755 /etc/pgbackrest
 	install -o root -g postgres -m 640 "$SECRETS/pgbackrest.conf" /etc/pgbackrest/pgbackrest.conf
 
-	# Memory for a 32 GB server (home's own settings are not needed:
+	# Memory and disk settings (home's own settings are not needed:
 	# the minimums a standby must meet are set from the backup below).
 	install -d -o postgres -g postgres "$PGCONF/conf.d"
 	cat >"$PGCONF/conf.d/memory.conf" <<-'EOF'
-	# a2-server-setup: a 32 GB server shared with the apps.
-	shared_buffers = 8GB
-	effective_cache_size = 20GB
+	# a2-server-setup: a 32 GB server shared with the apps and up to four
+	# heavy-job workers (~3 GB each at most), so Postgres reserves little;
+	# the rest is the OS file cache.
+	shared_buffers = 4GB
+	effective_cache_size = 12GB
 	work_mem = 32MB
 	maintenance_work_mem = 1GB
 	EOF
-	chown postgres:postgres "$PGCONF/conf.d/memory.conf"
+	cat >"$PGCONF/conf.d/tuning.conf" <<-'EOF'
+	# SSD disks, and fewer, larger checkpoints (2026-12-25).
+	random_page_cost = 1.1
+	effective_io_concurrency = 200
+	max_wal_size = 4GB
+	EOF
+	chown postgres:postgres "$PGCONF/conf.d/memory.conf" "$PGCONF/conf.d/tuning.conf"
 
 	if in_recovery; then
 		info "already a standby; last change replayed $(runuser -u postgres -- psql -tAc "SELECT date_trunc('second', now() - pg_last_xact_replay_timestamp())") ago"
