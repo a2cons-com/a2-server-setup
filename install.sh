@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # a2-server-setup: prepares a fresh Ubuntu 26.04 server as the STANDBY for
 # A2 Contracts and BI Inventory (a2cons-contracts deploy/README.md 5h, 7g C,
-# 7h; 2026-12-25). One command, as root, in tmux, on the new server:
+# 7h; 2026-12-25). One command, with sudo from your own account, in tmux, on the new server:
 #
 #     sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/a2cons-com/a2-server-setup/main/install.sh)"
 #
