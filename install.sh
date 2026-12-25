@@ -256,6 +256,17 @@ step_folders() {
 		install -d -o "$DEPLOY_USER" -g "$DEPLOY_USER" -m 700 "$(dirname "$path")"
 		install -o "$DEPLOY_USER" -g "$DEPLOY_USER" -m 600 "$A2/.secrets/$(basename "$path")" "$path"
 	fi
+	# The nightly dumps' folders (DB_BACKUP_DIR in each .env): only used
+	# on the primary, but a switch must find them ready.
+	local app_env backup_dir
+	for app_env in $A2/backend/.env $BI/backend/.env; do
+		backup_dir=$(env_value "$app_env" DB_BACKUP_DIR)
+		case "$backup_dir" in
+			'') ;;
+			/usr/data/*|/srv/*|/var/backups/*) [ -d "$backup_dir" ] || install -d -o "$DEPLOY_USER" -g "$DEPLOY_USER" -m 750 "$backup_dir" ;;
+			*) [ -d "$backup_dir" ] || warn "$app_env: DB_BACKUP_DIR $backup_dir does not exist here (a NAS mount?); make it, writable by $DEPLOY_USER" ;;
+		esac
+	done
 	# The deploy folders, so the units, daily-tasks.sh and a2-switch's
 	# own comparison have their files before the first deploy (which
 	# replaces them with the same files).
