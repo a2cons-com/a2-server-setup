@@ -5,8 +5,9 @@
 #
 #     sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/a2cons-com/a2-server-setup/main/install.sh)"
 #
-# Run it again after the deploys: it sees the code is there and finishes
-# (timers, checks). Run it any time after that: it only checks.
+# One run before the deploys is all it takes; the deploys start the
+# services. Run it again any time to check everything (it changes nothing
+# then, except turning on timers a server set up before 2026-12-25 lacks).
 #
 # Secrets come from ~/a2-secrets of the user running sudo (or
 # A2_SECRETS=<folder>), copied over by you; see README.md. This repo is public and holds no secrets. The
@@ -313,7 +314,7 @@ if s["status"]["code"] != 0 or not s.get("backup"):
 	info 'replacing the empty cluster with home'"'"'s (keeps it as main.before-standby); about 10 minutes, quiet until done'
 	systemctl stop postgresql@$PGV-main
 	if [ -e "$PGDATA.before-standby" ]; then
-		die "$PGDATA.before-standby already exists from an earlier try; look at it, remove it by hand, and run setup again"
+		die "$PGDATA.before-standby already exists from an earlier try; look at it, remove it by hand, and run the command again"
 	fi
 	mv "$PGDATA" "$PGDATA.before-standby"
 	install -d -o postgres -g postgres -m 700 "$PGDATA"
