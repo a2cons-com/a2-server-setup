@@ -59,7 +59,13 @@ load_settings() {
 	# shellcheck disable=SC1091
 	. "$SECRETS/server.conf"
 	: "${SERVER_NAME:?server.conf: SERVER_NAME is not set}"
-	: "${PUBLIC_IP:?server.conf: PUBLIC_IP is not set}"
+	# The server's own IPv4, from its network interface, unless given.
+	if [ -z "${PUBLIC_IP:-}" ]; then
+		PUBLIC_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+		case "$PUBLIC_IP" in
+			''|10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) die 'could not tell this server'"'"'s public IPv4 (it is behind NAT): set PUBLIC_IP in server.conf' ;;
+		esac
+	fi
 	: "${DEPLOY_USER:?server.conf: DEPLOY_USER is not set}"
 	SSH_PORT="${SSH_PORT:-22}"
 	TIMEZONE="${TIMEZONE:-America/New_York}"
