@@ -1,0 +1,28 @@
+# systemd --user unit -- the remote MCP endpoint for AI clients (Claude,
+# Claude Code). A separate ASGI process (uvicorn) of the same backend code:
+# the MCP transport streams and must not sit on gunicorn's worker pool.
+#
+# Serves, behind Apache (deploy/apache-bi-inventory.conf.example):
+#   /mcp                                   the tools (bearer-protected)
+#   /authorize /token /register /revoke    OAuth 2.1 (the login and approval
+#                                          pages are Django's, /api/mcp/...)
+#   /.well-known/oauth-authorization-server
+#   /.well-known/oauth-protected-resource[/mcp]
+#
+# One worker is plenty: every tool call is a thin request to the app's own
+# REST API on the loopback (gunicorn, 127.0.0.1:8001). Reads backend/.env
+# like gunicorn does. Restarted by the deploy once installed.
+
+[Unit]
+Description=BI Inventory -- MCP endpoint for AI clients (uvicorn)
+After=network.target bi-inventory-gunicorn.service
+
+[Service]
+WorkingDirectory=/usr/data/bi-inventory/backend
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/data/bi-inventory/backend/.venv/bin/uvicorn mcp_server.asgi:app --host 127.0.0.1 --port 8011 --workers 1 --proxy-headers --forwarded-allow-ips 127.0.0.1 --timeout-keep-alive 75
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

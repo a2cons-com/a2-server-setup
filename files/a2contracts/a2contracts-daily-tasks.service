@@ -1,0 +1,23 @@
+# systemd --user oneshot unit — runs everything scheduled once a day at
+# midnight (database backup, audit log retention, job-document prune,
+# overdue-schedule-task sweep — see deploy/daily-tasks.sh) then exits.
+# Triggered by a2contracts-daily-tasks.timer, not run directly. See
+# deploy/README.md for one-time install steps.
+#
+# Renamed 2026-09-04 from a2contracts-qbo-import.service now that this runs
+# more than just the QBO import — on a box with the old unit already
+# installed, disable/remove it before installing this one (see README).
+#
+# The QBO import and AHJ sync moved OUT to their own separately-scheduled
+# timers 2026-09-13 (a2contracts-qbo-daily-import.timer/
+# a2contracts-ahj-sync.timer) — the owner wanted each at its own specific
+# time of day, not lumped into this midnight run.
+
+[Unit]
+Description=A2 Contracts — daily maintenance tasks (DB backup, audit retention, prune)
+
+[Service]
+Type=oneshot
+WorkingDirectory=/usr/data/a2contracts/backend
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/data/a2contracts/deploy/daily-tasks.sh

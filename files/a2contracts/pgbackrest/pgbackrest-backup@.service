@@ -1,0 +1,22 @@
+# /etc/systemd/system/pgbackrest-backup@.service -- one pgBackRest backup
+# of the PRIMARY: %i = full or diff (deploy/README.md 7g). Writes
+# /var/lib/pgbackrest/info.json afterwards for the app's backup banner.
+#
+# ExecCondition (2026-12-02): `a2-switch guard` runs first, as root (+),
+# and skips the backup (exit 1) unless this server is still the primary
+# -- a server that was cut off while the other one was promoted must
+# never back up into the same bucket. Install /usr/local/sbin/a2-switch
+# (deploy/README.md 7h) BEFORE this file: without it no backup runs.
+[Unit]
+Description=pgBackRest %i backup of apps
+After=postgresql.service
+
+[Service]
+Type=oneshot
+User=postgres
+Group=postgres
+Nice=10
+IOSchedulingClass=idle
+ExecCondition=+/usr/local/sbin/a2-switch guard
+ExecStart=/usr/bin/pgbackrest --stanza=apps --type=%i backup
+ExecStartPost=/bin/sh -c '/usr/bin/pgbackrest --stanza=apps --output=json info > /var/lib/pgbackrest/info.json.tmp && mv /var/lib/pgbackrest/info.json.tmp /var/lib/pgbackrest/info.json && chmod 644 /var/lib/pgbackrest/info.json'

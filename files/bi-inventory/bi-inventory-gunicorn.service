@@ -1,0 +1,17 @@
+# systemd --user unit (no root/sudo needed to install or manage it) — runs
+# the Django API under gunicorn on 127.0.0.1:8001, where nginx reverse-proxies
+# to it. See deploy/README.md for one-time install steps.
+
+[Unit]
+Description=BI Inventory API (gunicorn)
+After=network.target
+
+[Service]
+WorkingDirectory=/usr/data/bi-inventory/backend
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/data/bi-inventory/backend/.venv/bin/gunicorn config.wsgi:application --bind 127.0.0.1:8001 --workers 2 --timeout 60
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

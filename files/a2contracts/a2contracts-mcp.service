@@ -1,0 +1,30 @@
+# systemd --user unit -- the remote MCP endpoint for AI clients (Claude,
+# Claude Code, ChatGPT...): docs/mcp-remote-auth-design.md. A separate
+# ASGI process (uvicorn) of the same backend code: the MCP transport
+# streams responses and must not sit on gunicorn's WSGI worker pool.
+#
+# Serves, behind Apache (deploy/apache-a2contracts.conf.example):
+#   /mcp                                   the tools (bearer-protected)
+#   /authorize /token /register /revoke    OAuth 2.1 (the consent page
+#                                          itself is Django's, /api/mcp/consent/)
+#   /.well-known/oauth-authorization-server
+#   /.well-known/oauth-protected-resource[/mcp]
+#
+# One worker is plenty: every tool call is a thin request to the app's
+# own REST API on the loopback. Reads .env like gunicorn does (settings
+# MCP_PUBLIC_URL / MCP_PUBLIC_HOST / MCP_INTERNAL_API_URL) -- restart
+# after changing them. Restarted by the deploy like the Celery units.
+
+[Unit]
+Description=A2 Contracts — MCP endpoint for AI clients (uvicorn)
+After=network.target a2contracts-gunicorn.service
+
+[Service]
+WorkingDirectory=/usr/data/a2contracts/backend
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/data/a2contracts/backend/.venv/bin/uvicorn mcp_server.asgi:app --host 127.0.0.1 --port 8010 --workers 1 --proxy-headers --forwarded-allow-ips 127.0.0.1 --timeout-keep-alive 75
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

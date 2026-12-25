@@ -1,0 +1,12 @@
+# Monday-Saturday 01:30 (server time): a differential (changes since the
+# last full).
+[Unit]
+Description=Daily pgBackRest differential backup
+
+[Timer]
+OnCalendar=Mon..Sat *-*-* 01:30
+Persistent=true
+Unit=pgbackrest-backup@diff.service
+
+[Install]
+WantedBy=timers.target

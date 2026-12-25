@@ -1,0 +1,49 @@
+# systemd --user unit (no root/sudo needed to install or manage it) — runs the
+# Django API under gunicorn on 127.0.0.1:8000, where Apache reverse-proxies to it.
+# See deploy/README.md for one-time install steps.
+
+[Unit]
+Description=A2 Contracts API (gunicorn)
+After=network.target
+
+[Service]
+WorkingDirectory=/usr/data/a2contracts/backend
+Environment=PYTHONUNBUFFERED=1
+# --timeout 120 (gunicorn's default is 30s) — originally sized for the
+# "Import Now" QBO sync running synchronously in-request; that's since moved
+# to a Celery task (2026-09-07, see estimating/tasks.py/QBOTransactionImportView),
+# so this no longer needs to cover it specifically. Left at 120 regardless --
+# a few other synchronous views still chain multiple external HTTPS calls in
+# one request (the location map's tile fetches, Dropbox/QBO's own OAuth
+# token exchanges), each individually capped at 5-15s but not bounded in
+# total count per request, so this is a worst-case margin, not dead weight.
+# Revisit only after auditing those call sites specifically, not by feel.
+#
+# --workers 3 -> 5 (2026-09-09): 3 was too few for this box's real traffic --
+# a couple of concurrently slow/stuck requests could exhaust the whole pool
+# and make completely unrelated requests fail with no trace in this unit's
+# own log (the request never reached a worker to be logged). The box has 8
+# vCPUs (textbook 2*cores+1 = 17), but this also runs Postgres/Celery/Apache
+# on the same machine -- 5 gives real headroom against a repeat of that
+# without the memory cost of a full sync-worker-per-vCPU count. Revisit
+# (raise further, or move to a threaded/async worker class) if exhaustion
+# recurs after this.
+#
+# --worker-class gthread --threads 4 (2026-09-18): a Polycam scan uploaded
+# from the iOS app over cellular came back 502. Apache streams the body
+# to gunicorn as it arrives, and a SYNC worker that spends more than
+# --timeout reading it is killed by the arbiter (WORKER TIMEOUT in this
+# unit's log -> 502 from the proxy). With gthread the main thread keeps
+# heart-beating while requests run in threads, so a slow multi-minute
+# upload just occupies one thread of one worker instead of getting shot;
+# 5 x 4 = 20 concurrent requests instead of 5, at the same memory (the
+# upload view no longer buffers the file in RAM either). --timeout stays
+# as the app-hang guard, unchanged; big uploads from the phone use the
+# resumable tus endpoint in short chunks, so no timeout anywhere needs
+# raising for them.
+ExecStart=/usr/data/a2contracts/backend/.venv/bin/gunicorn config.wsgi:application --bind 127.0.0.1:8000 --workers 5 --worker-class gthread --threads 4 --timeout 120
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

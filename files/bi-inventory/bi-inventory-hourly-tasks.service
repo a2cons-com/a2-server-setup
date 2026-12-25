@@ -1,0 +1,13 @@
+# systemd --user oneshot unit -- hourly jobs, currently the expiry
+# reminders (manage.py send_expiry_reminders: acts once a day per household,
+# at 10:00 or later in its time zone). Triggered by
+# bi-inventory-hourly-tasks.timer. See deploy/README.md.
+
+[Unit]
+Description=BI Inventory -- hourly tasks (expiry reminders)
+
+[Service]
+Type=oneshot
+WorkingDirectory=/usr/data/bi-inventory/backend
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/data/bi-inventory/backend/.venv/bin/python manage.py send_expiry_reminders

@@ -1,0 +1,833 @@
+#!/usr/bin/env python3
+"""a2-switch: moves the primary role between the two servers (home and the
+droplet) for every app in the switching Postgres cluster (`main`, stanza
+`apps`: A2 Contracts and BI Inventory). deploy/README.md 7h; 2026-11-20.
+
+Run as root. The copy root runs is installed by hand
+(/usr/local/sbin/a2-switch) and never straight from the deploy tree:
+the deploy user can change that tree, and root must never run what a
+push can change. `status` says when the deploy has a newer one.
+
+    a2-switch status     both servers, read-only: role, lag, apps, DNS, the note
+    a2-switch release    the primary, planned switch: stops the apps, saves a
+                         dump, sends the last WAL, stops Postgres
+    a2-switch promote    the standby: waits for that last WAL, promotes, turns
+                         on archiving and backups, starts the apps, points DNS
+    a2-switch follow     the old primary afterwards (or a failed one that came
+                         back): rebuilds as the standby of the new primary
+    a2-switch guard      run by the backup service before each pgBackRest
+                         backup: exit 0 = go ahead, 1 = skip (this server is
+                         not the primary any more, or it can't tell)
+
+`guard` (2026-12-02): when the other server is promoted while this one
+is cut off, nobody can run `follow` here, and this server comes back
+still thinking it is the primary. Its backups would then land in the same
+bucket from a copy that went its own way, and `follow` restores from the
+newest backup. So before every backup it compares its own timeline with
+the newest one in the bucket: a newer one there means another server was
+promoted after this one, and the backup is skipped. Each decision is
+written to GUARD_FILE for the app's backup banner.
+
+A planned switch is `release` on the primary, then `promote` on the
+standby, then `follow` on the old primary; nothing is lost. When the
+primary is gone, `promote` alone (it asks you to confirm); when that
+server comes back, `follow` on it before anything else.
+
+The switch note -- which server released or became primary, when, the
+WAL position and a fingerprint of the secrets -- is one small JSON object
+in the files bucket, written and read through A2 Contracts' own
+`manage.py switch_note` as the app's user.
+
+Settings: /etc/a2-switch.conf (deploy/a2-switch.conf.example).
+"""
+import argparse
+import configparser
+import datetime as dt
+import hashlib
+import json
+import os
+import pwd
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+CONFIG = '/etc/a2-switch.conf'
+INSTALLED = '/usr/local/sbin/a2-switch'
+CLOUDFLARE = 'https://api.cloudflare.com/client/v4'
+DEFAULT_TOKEN = '/etc/letsencrypt/cloudflare-a2cons.ini'
+
+
+class Stop(Exception):
+    """A refusal: printed as is, exit 1."""
+
+
+def say(text=''):
+    print(text, flush=True)
+
+
+def step(text):
+    say(f'\n== {text}')
+
+
+# ---------------------------------------------------------------- settings
+
+class App:
+    def __init__(self, name, section):
+        self.name = name
+        self.root = section.get('root', f'/usr/data/{name}')
+        self.units = section.get('units', '').split()
+        self.primary_units = section.get('primary_units', '').split()
+        self.env_file = os.path.join(self.root, section.get('env', 'backend/.env'))
+        self.server_role = section.getboolean('server_role', fallback=False)
+        self.dns_names = section.get('dns_names', '').split()
+        self.dns_token = section.get('dns_token', DEFAULT_TOKEN)
+        self.check_url = section.get('check_url', '')
+        self.same_env = section.get('same_env', '').split()
+        self.same_files = section.get('same_files', '').split()
+
+    @property
+    def user(self):
+        return pwd.getpwuid(os.stat(self.root).st_uid).pw_name
+
+
+class Settings:
+    def __init__(self, path):
+        parser = configparser.ConfigParser(inline_comment_prefixes=('#',))
+        if not parser.read(path):
+            raise Stop(f'{path} is missing: copy deploy/a2-switch.conf.example there (root, mode 600) and fill in this server (deploy/README.md 7h).')
+        server = parser['server']
+        self.name = server['name']
+        self.pg_version = server.get('pg_version', '18')
+        self.pg_cluster = server.get('pg_cluster', 'main')
+        self.pg_port = server.get('pg_port', '5432')
+        self.stanza = server.get('stanza', 'apps')
+        self.dns_type = server['dns_type'].upper()
+        self.dns_target = server['dns_target']
+        self.dump_dir = server.get('dump_dir', '/var/lib/postgresql/a2-switch')
+        self.note_app = server.get('note_app', 'a2contracts')
+        self.apps = [App(s.split(None, 1)[1], parser[s]) for s in parser.sections() if s.startswith('app ')]
+        if self.dns_type not in ('A', 'AAAA', 'CNAME'):
+            raise Stop(f'dns_type must be A, AAAA or CNAME, not {self.dns_type}')
+        if self.note_app not in [a.name for a in self.apps]:
+            raise Stop(f'note_app {self.note_app} has no [app {self.note_app}] section')
+
+    def app(self, name):
+        return next(a for a in self.apps if a.name == name)
+
+    @property
+    def conf_d(self):
+        return f'/etc/postgresql/{self.pg_version}/{self.pg_cluster}/conf.d'
+
+
+# ----------------------------------------------------------- small helpers
+
+def run(cmd, *, check=True, capture=True, cwd=None, timeout=None):
+    done = subprocess.run(cmd, capture_output=capture, text=True, cwd=cwd, timeout=timeout)
+    if check and done.returncode != 0:
+        detail = (done.stderr or done.stdout or '').strip() if capture else ''
+        raise Stop(f'failed ({done.returncode}): {" ".join(cmd)}{chr(10) + detail if detail else ""}')
+    return done
+
+
+def parse_lsn(text):
+    """'16/B374D848' -> an integer, so positions compare."""
+    high, low = text.strip().split('/')
+    return (int(high, 16) << 32) | int(low, 16)
+
+
+def read_env(path):
+    values = {}
+    try:
+        with open(path) as handle:
+            for line in handle:
+                line = line.strip()
+                if not line or line.startswith('#') or '=' not in line:
+                    continue
+                key, value = line.split('=', 1)
+                values[key.strip()] = value.strip().strip('"').strip("'")
+    except FileNotFoundError:
+        pass
+    return values
+
+
+def set_env(path, key, value):
+    """Sets KEY=value in an .env file (replaces the line, or appends it),
+    keeping the file's owner and mode."""
+    with open(path) as handle:
+        lines = handle.read().splitlines()
+    out, found = [], False
+    for line in lines:
+        if line.split('=', 1)[0].strip() == key and not line.lstrip().startswith('#'):
+            if not found:
+                out.append(f'{key}={value}')
+            found = True
+        else:
+            out.append(line)
+    if not found:
+        out.append(f'{key}={value}')
+    info = os.stat(path)
+    temp = f'{path}.a2-switch'
+    with open(temp, 'w') as handle:
+        handle.write('\n'.join(out) + '\n')
+    os.chown(temp, info.st_uid, info.st_gid)
+    os.chmod(temp, info.st_mode & 0o7777)
+    os.replace(temp, path)
+
+
+def short_hash(data):
+    return hashlib.sha256(data).hexdigest()[:12]
+
+
+def fingerprint(apps):
+    """Short hashes of what must be the same on both servers (never the
+    values): the listed .env lines and key files. 'absent' = not set."""
+    prints = {}
+    for app in apps:
+        env = read_env(app.env_file)
+        for key in app.same_env:
+            prints[f'{app.name}:{key}'] = short_hash(env[key].encode()) if key in env else 'absent'
+        for key in app.same_files:
+            path = env.get(key, '')
+            if not path:
+                prints[f'{app.name}:{key}'] = 'absent'
+                continue
+            try:
+                with open(path, 'rb') as handle:
+                    prints[f'{app.name}:{key}'] = short_hash(handle.read())
+            except OSError:
+                prints[f'{app.name}:{key}'] = 'missing file'
+    return prints
+
+
+def fingerprint_differences(mine, theirs):
+    return sorted(k for k in set(mine) | set(theirs) if mine.get(k) != theirs.get(k))
+
+
+def now_text():
+    return dt.datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')
+
+
+def confirm(question, answer):
+    say()
+    reply = input(f'{question}\nType "{answer}" to go on: ').strip()
+    if reply != answer:
+        raise Stop('Not confirmed: nothing more was done.')
+
+
+# ---------------------------------------------------------------- postgres
+
+class Postgres:
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    def status(self):
+        """'online', 'online,recovery', 'down' or '' (no such cluster)."""
+        done = run(['pg_lsclusters', '-h'], check=False)
+        for line in done.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 4 and parts[0] == self.cfg.pg_version and parts[1] == self.cfg.pg_cluster:
+                return parts[3]
+        return ''
+
+    def online(self):
+        return self.status().startswith('online')
+
+    def data_dir(self):
+        done = run(['pg_lsclusters', '-h'], check=False)
+        for line in done.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 6 and parts[0] == self.cfg.pg_version and parts[1] == self.cfg.pg_cluster:
+                return parts[5]
+        raise Stop(f'no cluster {self.cfg.pg_version}/{self.cfg.pg_cluster}')
+
+    def fence(self):
+        """While stopped: a standby.signal, so if this server reboots before
+        `follow`, Postgres comes back read-only instead of as a second
+        primary."""
+        path = os.path.join(self.data_dir(), 'standby.signal')
+        open(path, 'a').close()
+        postgres = pwd.getpwnam('postgres')
+        os.chown(path, postgres.pw_uid, postgres.pw_gid)
+
+    def sql(self, query, db='postgres', check=True):
+        done = run(['runuser', '-u', 'postgres', '--', 'psql', '-X', '-At', '-p', self.cfg.pg_port, '-d', db, '-c', query], check=check)
+        return done.stdout.strip()
+
+    def in_recovery(self):
+        return self.sql('SELECT pg_is_in_recovery()') == 't'
+
+    def ctl(self, action):
+        run(['pg_ctlcluster', self.cfg.pg_version, self.cfg.pg_cluster, action], capture=False)
+
+    def replay_lsn(self):
+        value = self.sql('SELECT pg_last_wal_replay_lsn()')
+        return parse_lsn(value) if value else 0
+
+    def behind(self):
+        return self.sql("SELECT coalesce(date_trunc('second', now() - pg_last_xact_replay_timestamp())::text, 'unknown')")
+
+    def client_connections(self):
+        return int(self.sql("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND datname IS NOT NULL"))
+
+    def wait_until(self, test, seconds, what):
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            try:
+                if test():
+                    return True
+            except Stop:
+                pass
+            time.sleep(2)
+        raise Stop(f'Gave up after {seconds} s waiting for {what}.')
+
+    def databases(self):
+        return self.sql("SELECT datname FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres' ORDER BY 1").split()
+
+    def pgbackrest(self, *args, capture=True, check=True):
+        return run(['runuser', '-u', 'postgres', '--', 'pgbackrest', f'--stanza={self.cfg.stanza}', *args], capture=capture, check=check)
+
+
+def dump_all(pg, cfg):
+    """A pg_dump of every database before this server stops being the
+    primary, always: what was only here is never lost (deleted by hand
+    once the switch is fine)."""
+    folder = os.path.join(cfg.dump_dir, dt.datetime.now().strftime('%Y%m%d-%H%M%S'))
+    os.makedirs(folder, exist_ok=True)
+    postgres = pwd.getpwnam('postgres')
+    for path in (cfg.dump_dir, folder):
+        os.chown(path, postgres.pw_uid, postgres.pw_gid)
+        os.chmod(path, 0o700)
+    for db in pg.databases():
+        target = os.path.join(folder, f'{db}.dump')
+        run(['runuser', '-u', 'postgres', '--', 'pg_dump', '-p', cfg.pg_port, '-Fc', '-f', target, db])
+        say(f'  {db}: {target} ({os.path.getsize(target) // 1024} KB)')
+    return folder
+
+
+def stop_connections(pg):
+    for _ in range(10):
+        if pg.client_connections() == 0:
+            return
+        time.sleep(2)
+    left = pg.sql("SELECT string_agg(datname || ' (' || coalesce(application_name, '') || ')', ', ') FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND datname IS NOT NULL")
+    say(f'  still connected after 20 s, closing: {left}')
+    pg.sql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND datname IS NOT NULL")
+
+
+# ------------------------------------------------------------------- units
+
+def user_systemctl(app, *args, check=True):
+    return run(['systemctl', '--user', f'--machine={app.user}@', *args], check=check)
+
+
+def unit_state(app, unit):
+    active = user_systemctl(app, 'is-active', unit, check=False).stdout.strip() or 'unknown'
+    enabled = user_systemctl(app, 'is-enabled', unit, check=False).stdout.strip() or 'unknown'
+    return f'{active}, {enabled}'
+
+
+def stop_apps(cfg):
+    for app in cfg.apps:
+        units = app.units + app.primary_units
+        if units:
+            user_systemctl(app, 'stop', *units)
+            say(f'  {app.name}: stopped {" ".join(units)}')
+        if app.primary_units:
+            user_systemctl(app, 'disable', *app.primary_units)
+
+
+def set_roles(cfg, role):
+    for app in cfg.apps:
+        if app.server_role:
+            set_env(app.env_file, 'SERVER_ROLE', role)
+            say(f'  {app.name}: SERVER_ROLE={role}')
+
+
+def start_apps(cfg, primary):
+    for app in cfg.apps:
+        if app.units:
+            user_systemctl(app, 'restart', *app.units)
+            say(f'  {app.name}: restarted {" ".join(app.units)}')
+        if app.primary_units:
+            if primary:
+                user_systemctl(app, 'enable', '--now', *app.primary_units)
+                say(f'  {app.name}: enabled and started {" ".join(app.primary_units)}')
+            else:
+                user_systemctl(app, 'disable', '--now', *app.primary_units)
+
+
+BACKUP_TIMERS = ('pgbackrest-full.timer', 'pgbackrest-diff.timer')
+GUARD_FILE = '/var/lib/pgbackrest/guard.json'
+
+
+def wal_timeline(name):
+    """'0000000200000001000000AB' or '00000002.history' -> 2."""
+    return int(name[:8], 16)
+
+
+def newest_timeline(info, histories):
+    """The highest timeline the bucket has seen: its newest WAL segment
+    (`pgbackrest info` JSON, a list of stanzas) and its .history files
+    (written the moment a server is promoted, before any segment)."""
+    found = [wal_timeline(name) for name in histories]
+    for stanza in info or []:
+        for archive in stanza.get('archive') or []:
+            if archive.get('max'):
+                found.append(wal_timeline(archive['max']))
+    return max(found) if found else None
+
+
+def guard_decision(mine, newest):
+    """(go ahead?, why) from this server's timeline and the bucket's."""
+    if newest is None:
+        return True, f'timeline {mine}; the bucket has no WAL yet'
+    if newest > mine:
+        return False, (f'another server was promoted after this one: the bucket is on timeline {newest}, '
+                       f'this server on {mine}. Run `sudo a2-switch follow` here.')
+    return True, f'timeline {mine}, the newest in the bucket'
+
+
+def write_guard(go, reason):
+    try:
+        with open(GUARD_FILE + '.tmp', 'w') as handle:
+            json.dump({'at': int(time.time()), 'skipped': not go, 'reason': reason}, handle)
+        os.chmod(GUARD_FILE + '.tmp', 0o644)
+        os.replace(GUARD_FILE + '.tmp', GUARD_FILE)
+    except OSError as exc:
+        say(f'  could not write {GUARD_FILE}: {exc}')
+
+
+def backup_timers(cfg, on):
+    if on:
+        source = os.path.join(cfg.app(cfg.note_app).root, 'deploy', 'pgbackrest')
+        for name in ('pgbackrest-backup@.service', *BACKUP_TIMERS):
+            target = os.path.join('/etc/systemd/system', name)
+            if not os.path.exists(target):
+                shutil.copy(os.path.join(source, name), target)
+                say(f'  installed {target}')
+        run(['systemctl', 'daemon-reload'])
+        run(['systemctl', 'enable', '--now', *BACKUP_TIMERS])
+        say('  backup timers on')
+    else:
+        run(['systemctl', 'disable', '--now', *BACKUP_TIMERS], check=False)
+        say('  backup timers off')
+
+
+# -------------------------------------------------------------- the note
+
+def manage(cfg, *args, check=True):
+    app = cfg.app(cfg.note_app)
+    backend = os.path.dirname(app.env_file)
+    return run(['runuser', '-u', app.user, '--', os.path.join(backend, '.venv/bin/python'), 'manage.py', *args], cwd=backend, check=check)
+
+
+def read_note(cfg):
+    try:
+        return json.loads(manage(cfg, 'switch_note').stdout or '{}')
+    except (Stop, ValueError) as exc:
+        say(f'  could not read the switch note: {exc}')
+        return None
+
+
+def write_note(cfg, note):
+    manage(cfg, 'switch_note', '--write', json.dumps(note))
+
+
+def describe_note(note):
+    if note is None:
+        return 'unreadable'
+    if not note:
+        return 'none yet'
+    text = f'{note.get("state")} by {note.get("server")} at {note.get("at")}'
+    if note.get('lsn'):
+        text += f', WAL {note["lsn"]}'
+    return text
+
+
+# ------------------------------------------------------------- cloudflare
+
+def cloudflare_token(path):
+    try:
+        with open(path) as handle:
+            for line in handle:
+                if line.split('=', 1)[0].strip() == 'dns_cloudflare_api_token':
+                    return line.split('=', 1)[1].strip()
+    except OSError as exc:
+        raise Stop(f'cannot read the Cloudflare token file {path}: {exc}') from exc
+    raise Stop(f'no dns_cloudflare_api_token line in {path}')
+
+
+def cloudflare(token, method, path, body=None):
+    request = urllib.request.Request(
+        CLOUDFLARE + path, method=method, data=json.dumps(body).encode() if body is not None else None,
+        headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            data = json.loads(response.read() or b'{}')
+    except urllib.error.HTTPError as exc:
+        raise Stop(f'Cloudflare {method} {path}: {exc.code} {exc.read()[:300]!r}') from exc
+    if not data.get('success', False):
+        raise Stop(f'Cloudflare {method} {path}: {data.get("errors")}')
+    return data.get('result')
+
+
+def zone_of(token, name):
+    labels = name.split('.')
+    for start in range(len(labels) - 1):
+        zones = cloudflare(token, 'GET', f'/zones?name={".".join(labels[start:])}')
+        if zones:
+            return zones[0]['id']
+    raise Stop(f'no Cloudflare zone this token can see holds {name}')
+
+
+def address_records(token, zone, name):
+    records = cloudflare(token, 'GET', f'/zones/{zone}/dns_records?name={name}&per_page=50') or []
+    return [r for r in records if r['type'] in ('A', 'AAAA', 'CNAME')]
+
+
+def plan_dns(records, kind, target):
+    """What to do so `name` points at this server: ('keep', None),
+    ('update', record) or ('replace', [records]) / ('create', [])."""
+    same = [r for r in records if r['type'] == kind]
+    if len(records) == 1 and same:
+        return ('keep', same[0]) if same[0]['content'].rstrip('.') == target.rstrip('.') else ('update', same[0])
+    return ('replace', records) if records else ('create', [])
+
+
+def point_dns(name, token_file, kind, target):
+    token = cloudflare_token(token_file)
+    zone = zone_of(token, name)
+    records = address_records(token, zone, name)
+    action, found = plan_dns(records, kind, target)
+    if action == 'keep':
+        return f'{name}: already {kind} {target}'
+    if action == 'update':
+        cloudflare(token, 'PATCH', f'/zones/{zone}/dns_records/{found["id"]}', {'content': target})
+        return f'{name}: {kind} {found["content"]} -> {target}'
+    proxied = any(r.get('proxied') for r in found)
+    for record in found:
+        cloudflare(token, 'DELETE', f'/zones/{zone}/dns_records/{record["id"]}')
+    cloudflare(token, 'POST', f'/zones/{zone}/dns_records', {'type': kind, 'name': name, 'content': target, 'ttl': 300, 'proxied': proxied})
+    was = ', '.join(f'{r["type"]} {r["content"]}' for r in found) or 'nothing'
+    return f'{name}: {was} -> {kind} {target}'
+
+
+def current_dns(name, token_file):
+    try:
+        token = cloudflare_token(token_file)
+        records = address_records(token, zone_of(token, name), name)
+    except Stop as exc:
+        return f'?? {exc}'
+    return ', '.join(f'{r["type"]} {r["content"]}' for r in records) or 'no record'
+
+
+def local_check(name, path):
+    """The app as this server serves it (Apache here, not wherever DNS
+    points now): HTTP status code."""
+    done = run(['curl', '-sS', '-o', '/dev/null', '-w', '%{http_code}', '--max-time', '15',
+                '--resolve', f'{name}:443:127.0.0.1', f'https://{name}{path}'], check=False)
+    return done.stdout.strip() or '000'
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_status(cfg, args):
+    pg = Postgres(cfg)
+    say(f'This server: {cfg.name} (cluster {cfg.pg_version}/{cfg.pg_cluster}, port {cfg.pg_port})')
+    state = pg.status()
+    if not state:
+        say('  Postgres: no such cluster')
+    elif not state.startswith('online'):
+        say(f'  Postgres: {state}')
+    elif pg.in_recovery():
+        say(f'  Postgres: STANDBY, read-only; last change replayed {pg.behind()} ago')
+    else:
+        archiver = pg.sql("SELECT coalesce(last_archived_wal, '-') || ' at ' || coalesce(date_trunc('second', last_archived_time)::text, '-') || ', failures ' || failed_count FROM pg_stat_archiver")
+        say(f'  Postgres: PRIMARY, read-write; archive_mode={pg.sql("SHOW archive_mode")}; last archived {archiver}')
+    timers = run(['systemctl', 'is-enabled', *BACKUP_TIMERS], check=False).stdout.split()
+    say(f'  backup timers: {", ".join(timers) or "not installed"}')
+    archive = os.path.join(cfg.conf_d, 'archive.conf')
+    say(f'  {archive}: {"present" if os.path.exists(archive) else "MISSING (promote installs it)"}')
+
+    for app in cfg.apps:
+        say(f'\n{app.name} ({app.root}, user {app.user})')
+        if app.server_role:
+            say(f'  SERVER_ROLE={read_env(app.env_file).get("SERVER_ROLE", "(not set: standby)")}')
+        for unit in app.units + app.primary_units:
+            say(f'  {unit}: {unit_state(app, unit)}{"  (primary only)" if unit in app.primary_units else ""}')
+        for name in app.dns_names:
+            say(f'  DNS {name}: {current_dns(name, app.dns_token)}')
+
+    say(f'\nThis server, when primary, puts in DNS: {cfg.dns_type} {cfg.dns_target}')
+    note = read_note(cfg)
+    say(f'Switch note: {describe_note(note)}')
+    mine = fingerprint(cfg.apps)
+    if note and note.get('fingerprint') and note.get('server') != cfg.name:
+        differ = fingerprint_differences(mine, note['fingerprint'])
+        say(f'Secrets vs {note["server"]}: ' + ('the same' if not differ else 'DIFFERENT: ' + ', '.join(differ)))
+    absent = [k for k, v in mine.items() if v in ('absent', 'missing file')]
+    if absent:
+        say(f'Not set here: {", ".join(absent)}')
+
+    bundled = os.path.join(cfg.app(cfg.note_app).root, 'deploy', 'a2-switch')
+    if os.path.exists(bundled) and os.path.exists(INSTALLED):
+        with open(bundled, 'rb') as a, open(INSTALLED, 'rb') as b:
+            if a.read() != b.read():
+                say(f'\nThe deploy has a different a2-switch: read `diff {INSTALLED} {bundled}`, then `install -m 755 {bundled} {INSTALLED}`.')
+
+
+def cmd_release(cfg, args):
+    pg = Postgres(cfg)
+    if not pg.online():
+        raise Stop('Postgres is not running here: nothing to release.')
+    if pg.in_recovery():
+        raise Stop('This server is the standby. Run release on the primary.')
+    confirm(f'This stops every app on {cfg.name} (the sites are down until promote finishes on the other server).', 'release')
+
+    step('Stopping the apps')
+    stop_apps(cfg)
+    stop_connections(pg)
+
+    step('Saving a dump of every database')
+    folder = dump_all(pg, cfg)
+
+    step('Sending the last WAL to the bucket')
+    segment_size = int(pg.sql("SELECT setting FROM pg_settings WHERE name = 'wal_segment_size'"))
+    pg.sql('CHECKPOINT')
+    last = pg.sql('SELECT pg_walfile_name(pg_current_wal_lsn())')
+    lsn = pg.sql('SELECT pg_switch_wal()')
+    timeline = pg.sql('SELECT timeline_id FROM pg_control_checkpoint()')
+    pg.wait_until(lambda: pg.sql('SELECT coalesce(last_archived_wal, \'\') FROM pg_stat_archiver')[:24] >= last, 300, f'{last} to reach the bucket')
+    say(f'  archived through {last}; release position {lsn}')
+
+    step('Stopping Postgres and the backup timers')
+    backup_timers(cfg, on=False)
+    pg.ctl('stop')
+    pg.fence()
+    set_roles(cfg, 'standby')
+
+    write_note(cfg, {'state': 'released', 'server': cfg.name, 'at': now_text(), 'lsn': lsn,
+                     'segment': last, 'segment_size': segment_size, 'timeline': timeline, 'fingerprint': fingerprint(cfg.apps)})
+    say(f'\nReleased. Next, on the other server: sudo a2-switch promote\nThen here: sudo a2-switch follow (in tmux)\nThe dump is in {folder}; delete it once the switch is fine.')
+
+
+def wait_caught_up(pg, target):
+    """Until the standby has replayed up to the release position."""
+    say(f'  waiting to replay up to {target}')
+    goal = parse_lsn(target)
+    pg.wait_until(lambda: pg.replay_lsn() >= goal, 600, 'the last WAL from the other server')
+    say('  caught up')
+
+
+def wait_settled(pg):
+    """Unplanned: until nothing new has been replayed for 20 s."""
+    say('  replaying what is in the bucket')
+    last, quiet = pg.replay_lsn(), 0
+    while quiet < 20:
+        time.sleep(5)
+        now = pg.replay_lsn()
+        quiet = quiet + 5 if now == last else 0
+        last = now
+    say(f'  nothing new for 20 s; last change replayed {pg.behind()} ago')
+
+
+def ensure_archiving(pg, cfg):
+    target = os.path.join(cfg.conf_d, 'archive.conf')
+    if os.path.exists(target):
+        return
+    source = os.path.join(cfg.app(cfg.note_app).root, 'deploy', 'pgbackrest', 'archive.conf.example')
+    shutil.copy(source, target)
+    postgres = pwd.getpwnam('postgres')
+    os.chown(target, postgres.pw_uid, postgres.pw_gid)
+    say(f'  installed {target}; restarting the standby to read it')
+    pg.ctl('restart')
+    pg.wait_until(pg.in_recovery, 120, 'the standby to come back')
+
+
+def cmd_promote(cfg, args):
+    pg = Postgres(cfg)
+    if not pg.online():
+        raise Stop('Postgres is not running here. Start it first: pg_ctlcluster ' + f'{cfg.pg_version} {cfg.pg_cluster} start')
+    if not pg.in_recovery():
+        raise Stop('This server is already the primary (read-write). Nothing to promote.')
+
+    note = read_note(cfg)
+    planned = bool(note and note.get('state') == 'released' and note.get('server') != cfg.name)
+    if planned:
+        say(f'The other server released: {describe_note(note)}')
+        differ = fingerprint_differences(fingerprint(cfg.apps), note.get('fingerprint') or {})
+        if differ and not args.force:
+            raise Stop('These secrets differ from the other server (the app would break here): ' + ', '.join(differ)
+                       + '\nMake them the same in .env (or the key files), then run promote again; --force skips this check.')
+    else:
+        confirm(f'The switch note says: {describe_note(note)}. The other server did not release.\n'
+                'Promote only if it is down or unreachable: whatever it saved after its last WAL reached the bucket '
+                '(about a minute) stays only there; `follow` saves it as a dump when it comes back.', 'promote')
+
+    step('Catching up')
+    ensure_archiving(pg, cfg)
+    if planned:
+        wait_caught_up(pg, note['lsn'])
+    else:
+        wait_settled(pg)
+
+    step('Promoting')
+    pg.ctl('promote')
+    pg.wait_until(lambda: not pg.in_recovery(), 120, 'Postgres to become read-write')
+    say(f'  read-write; timeline {pg.sql("SELECT timeline_id FROM pg_control_checkpoint()")}')
+
+    step('WAL archiving')
+    check = pg.pgbackrest('check', check=False)
+    say('  WAL archiving works' if check.returncode == 0 else
+        f'  WAL ARCHIVING FAILS -- fix it today (WAL piles up on disk until it works):\n{check.stderr.strip()[-600:]}')
+
+    step('Starting the apps')
+    set_roles(cfg, 'primary')
+    start_apps(cfg, primary=True)
+    failing = []
+    for app in cfg.apps:
+        for name in app.dns_names[:1]:
+            if not app.check_url:
+                continue
+            code = '000'
+            for _ in range(15):
+                code = local_check(name, app.check_url)
+                if code == '200':
+                    break
+                time.sleep(2)
+            say(f'  {name}{app.check_url}: {code}')
+            if code != '200':
+                failing.append(name)
+
+    if args.no_dns:
+        step('DNS: skipped (--no-dns)')
+    else:
+        step('DNS')
+        for app in cfg.apps:
+            for name in app.dns_names:
+                try:
+                    say('  ' + point_dns(name, app.dns_token, cfg.dns_type, cfg.dns_target))
+                except Stop as exc:
+                    say(f'  {name}: NOT CHANGED -- {exc}')
+                    failing.append(name)
+
+    write_note(cfg, {'state': 'primary', 'server': cfg.name, 'at': now_text(), 'planned': planned,
+                     'fingerprint': fingerprint(cfg.apps)})
+
+    # No extra full backup: the bucket's last backup plus the WAL already
+    # reach across the switch, and release kept a pg_dump. The timers are
+    # Persistent, so a run missed while this was the standby fires now.
+    step('Backups')
+    backup_timers(cfg, on=True)
+
+    step('transition_check')
+    done = manage(cfg, 'transition_check', check=False)
+    say(done.stdout.rstrip())
+    say(f'\n{cfg.name} is the primary.' + (f' CHECK: {", ".join(failing)}' if failing else ''))
+    say('Next, on the old primary (when it is reachable): sudo a2-switch follow (in tmux)')
+
+
+def cmd_follow(cfg, args):
+    pg = Postgres(cfg)
+    note = read_note(cfg)
+    if note and note.get('state') == 'released' and note.get('server') == cfg.name:
+        raise Stop('This server released, but the other one has not promoted yet: run `a2-switch promote` there first.')
+    if note and note.get('state') == 'primary' and note.get('server') == cfg.name and not args.force:
+        raise Stop('The switch note names THIS server as the primary. Promote the other one first (or --force if the note is stale).')
+    if pg.online() and pg.in_recovery() and not args.force:
+        raise Stop('This server is already a standby. (--force rebuilds it anyway.)')
+    if not os.environ.get('TMUX') and not os.environ.get('STY'):
+        confirm('Not inside tmux: the rebuild runs for minutes and stops if the connection drops (tmux new -s follow).', 'go on')
+
+    step('Stopping the apps')
+    stop_apps(cfg)
+    if pg.online() and not pg.in_recovery():
+        say('  Postgres is still read-write here: saving a dump first, so changes made only here are kept')
+        stop_connections(pg)
+        say(f'  dump: {dump_all(pg, cfg)}')
+    backup_timers(cfg, on=False)
+    set_roles(cfg, 'standby')
+    if pg.online():
+        pg.ctl('stop')
+    pg.fence()
+
+    step('Rebuilding from the bucket as the standby (only what differs is downloaded)')
+    pg.pgbackrest('--delta', '--type=standby', 'restore', capture=False)
+    pg.ctl('start')
+    pg.wait_until(pg.in_recovery, 300, 'the standby to start')
+    say(f'  following; last change replayed {pg.behind()} ago')
+
+    step('Starting the apps (read-only)')
+    start_apps(cfg, primary=False)
+    say(f'\n{cfg.name} is the standby.')
+
+
+def cmd_guard(cfg, args):
+    try:
+        pg = Postgres(cfg)
+        if not pg.online():
+            raise Stop('Postgres is not running here')
+        if pg.in_recovery():
+            raise Stop('this server is a standby')
+        # The timeline being written now: right after a promote the last
+        # checkpoint still names the old one.
+        mine = wal_timeline(pg.sql('SELECT pg_walfile_name(pg_current_wal_lsn())'))
+        info = json.loads(pg.pgbackrest('--output=json', 'info').stdout or '[]')
+        histories = []
+        for stanza in info:
+            for archive in stanza.get('archive') or []:
+                # repo-ls takes no --stanza; the path is under repo1-path.
+                listed = run(['runuser', '-u', 'postgres', '--', 'pgbackrest', 'repo-ls', '--filter=\\.history$',
+                              f'archive/{cfg.stanza}/{archive["id"]}']).stdout
+                histories += [line.strip() for line in listed.splitlines() if line.strip()]
+        go, reason = guard_decision(mine, newest_timeline(info, histories))
+    except (Stop, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+        go, reason = False, f"can't tell whether this server is still the primary: {exc}"
+    say(('Backup goes ahead: ' if go else 'Backup SKIPPED: ') + reason)
+    write_guard(go, reason)
+    if not go:
+        raise Stop(reason)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog='a2-switch', description=__doc__.split('\n\n')[0])
+    parser.add_argument('--config', default=CONFIG)
+    sub = parser.add_subparsers(dest='command', required=True)
+    sub.add_parser('status', help='read-only: role, lag, apps, DNS, the switch note')
+    sub.add_parser('release', help='the primary, planned switch: stop, dump, last WAL, stop Postgres')
+    promote = sub.add_parser('promote', help='the standby: become the primary')
+    promote.add_argument('--no-dns', action='store_true', help='leave DNS alone')
+    promote.add_argument('--force', action='store_true', help='promote even if secrets differ')
+    follow = sub.add_parser('follow', help='the old primary: become the standby')
+    follow.add_argument('--force', action='store_true', help='rebuild even if already a standby, or the note names this server')
+    sub.add_parser('guard', help='before a backup: exit 1 (skip) unless this server is still the primary')
+    args = parser.parse_args(argv)
+    if os.geteuid() != 0:
+        say('Run as root: sudo a2-switch ' + args.command)
+        return 1
+    try:
+        if args.command == 'guard':
+            try:
+                cfg = Settings(args.config)
+            except Stop as exc:
+                write_guard(False, f'no settings: {exc}')
+                raise
+            cmd_guard(cfg, args)
+            return 0
+        cfg = Settings(args.config)
+        {'status': cmd_status, 'release': cmd_release, 'promote': cmd_promote, 'follow': cmd_follow}[args.command](cfg, args)
+    except Stop as exc:
+        say(f'\nSTOPPED: {exc}')
+        return 1
+    except KeyboardInterrupt:
+        say('\nInterrupted.')
+        return 130
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

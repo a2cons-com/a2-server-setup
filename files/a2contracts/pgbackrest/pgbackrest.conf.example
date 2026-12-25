@@ -1,0 +1,46 @@
+# /etc/pgbackrest/pgbackrest.conf -- the continuous backup of Postgres
+# cluster `main` (deploy/README.md 7g, 2026-11-19). Owner root:postgres,
+# mode 640: it holds the bucket key and the encryption passphrase.
+#
+# The SAME file on both servers: the primary archives and backs up, the
+# standby only reads. Stanza `apps`: the cluster holds every app that
+# switches with this one (a2contracts, bi_inventory). Nextcloud, A2Qbo
+# and MEP Tools live in their own home-only clusters and are not in here.
+
+[global]
+repo1-type=s3
+repo1-s3-endpoint=s3.<region>.backblazeb2.com
+repo1-s3-region=<region>
+repo1-s3-bucket=a2contracts-wal
+repo1-s3-key=<keyID, Read and Write, this bucket only>
+repo1-s3-key-secret=<applicationKey>
+repo1-s3-uri-style=path
+repo1-path=/apps
+# Encrypted on the server before it leaves. The same passphrase as the
+# nightly dumps (DB_BACKUP_ENCRYPTION_PASSPHRASE in backend/.env).
+# Can't be changed after stanza-create without starting over.
+repo1-cipher-type=aes-256-cbc
+repo1-cipher-pass=<DB_BACKUP_ENCRYPTION_PASSPHRASE>
+# Four weekly full backups (a month of point-in-time recovery); the
+# daily differentials and the WAL between them go with their full.
+repo1-retention-full-type=count
+repo1-retention-full=4
+# Small files packed into a few uploads (thousands of 8-16 KB table
+# files otherwise go one by one: the first full took 21 minutes), and
+# diffs upload only the changed blocks.
+repo1-bundle=y
+repo1-block=y
+compress-type=zst
+process-max=2
+start-fast=y
+log-level-console=info
+log-level-file=detail
+archive-async=y
+spool-path=/var/spool/pgbackrest
+
+[global:archive-push]
+compress-level=3
+
+[apps]
+pg1-path=/var/lib/postgresql/18/main
+pg1-port=5432

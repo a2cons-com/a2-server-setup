@@ -1,0 +1,33 @@
+# systemd --user unit (no root/sudo needed to install or manage it) — runs the
+# Celery worker that actually executes every job enqueued by the app (QBO
+# import, proposal/payment application/schedule PDF, payment history PDF/
+# xlsx) and by the daily-tasks.sh cron (QBO import, job-document prune). See
+# deploy/README.md for one-time install steps, and config/settings.py's own
+# CELERY_* comment for why this exists at all.
+#
+# One worker process is enough for this app's current volume (single-box,
+# one company's request at a time) -- add `-c <N>` to ExecStart for more
+# concurrency, or run additional worker instances if a future heavy/
+# long-running job type ever needs its own dedicated queue (see
+# deploy/README.md's own note on this).
+
+[Unit]
+Description=A2 Contracts Celery worker
+After=network.target
+
+[Service]
+WorkingDirectory=/usr/data/a2contracts/backend
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/data/a2contracts/backend/.venv/bin/celery -A config worker -l info
+Restart=on-failure
+RestartSec=2
+# A restart (every deploy) sends SIGTERM; Celery then finishes the tasks
+# it is running before exiting. systemd's default is to SIGKILL after 90s,
+# which is shorter than a permit sync or a full QBO import -- the killed
+# task was lost and its job never finished (2026-09-17). Ten minutes
+# lets a warm shutdown complete; a task that outlives even that is
+# re-queued by CELERY_TASK_REJECT_ON_WORKER_LOST (settings.py).
+TimeoutStopSec=600
+
+[Install]
+WantedBy=default.target

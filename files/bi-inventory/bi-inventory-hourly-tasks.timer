@@ -1,0 +1,12 @@
+# Fires bi-inventory-hourly-tasks.service every hour. See deploy/README.md.
+
+[Unit]
+Description=Hourly trigger for BI Inventory tasks
+
+[Timer]
+OnCalendar=hourly
+# Catch up once after the box was off.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

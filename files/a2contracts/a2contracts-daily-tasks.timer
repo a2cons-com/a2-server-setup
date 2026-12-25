@@ -1,0 +1,14 @@
+# Fires a2contracts-daily-tasks.service once a day. See deploy/README.md
+# for one-time install steps.
+
+[Unit]
+Description=Daily trigger for A2 Contracts' daily maintenance tasks
+
+[Timer]
+OnCalendar=daily
+# If the box was off/asleep when the last daily fire was due, run it once on
+# next boot instead of silently skipping a whole day's tasks.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

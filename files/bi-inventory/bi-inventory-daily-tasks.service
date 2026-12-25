@@ -1,0 +1,12 @@
+# systemd --user oneshot unit -- nightly maintenance (database backup,
+# audit log retention; see deploy/daily-tasks.sh), then exits. Triggered by
+# bi-inventory-daily-tasks.timer. See deploy/README.md for install steps.
+
+[Unit]
+Description=BI Inventory -- daily maintenance (DB backup, audit retention)
+
+[Service]
+Type=oneshot
+WorkingDirectory=/usr/data/bi-inventory/backend
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/data/bi-inventory/deploy/daily-tasks.sh

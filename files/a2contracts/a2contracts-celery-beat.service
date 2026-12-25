@@ -1,0 +1,48 @@
+# systemd --user unit -- Celery Beat, the scheduler for every recurring APP
+# job (AHJ sync, QBO import, the morning notification sweeps, the
+# inspector-route poll). The schedule itself lives in code:
+# backend/config/settings.py's CELERY_BEAT_SCHEDULE, so a new or changed
+# schedule ships with the next push and needs nothing installed here.
+# Migrated 2026-09-16 from one systemd timer per job (see deploy/README.md
+# section 7d, including which old timers to disable).
+#
+# Beat only ENQUEUES; the real work runs on a2contracts-celery-worker.
+#
+# EXACTLY ONE instance, ever. Two Beats = every scheduled job twice (two
+# AHJ crawls, two notification sweeps -> duplicate pushes). One box, one
+# service -- never enable this on a second host without disabling it here.
+#
+# `-s` puts Beat's own small state file (last-run times; a SQLite shelf,
+# so a -shm/-wal pair appears next to it) in systemd's per-service state
+# directory (StateDirectory= below -> ~/.local/state/a2contracts/ for a
+# --user unit), OUTSIDE the deploy tree: backend/ is rewritten with
+# --delete on every push, and the checkout root is not a place for
+# runtime litter either (it first landed there, 2026-09-16). Losing the
+# file is harmless (Beat just resumes from the schedule).
+#
+# Not "Persistent": a fire missed while the box was down is skipped, not
+# caught up. Fine for everything here (a stale sweep is worthless anyway);
+# NOT fine for the database backup, which is why that stays on the
+# systemd a2contracts-daily-tasks.timer. See deploy/README.md.
+
+[Unit]
+Description=A2 Contracts — Celery Beat (scheduler for recurring app jobs)
+After=network.target a2contracts-celery-worker.service
+
+[Service]
+WorkingDirectory=/usr/data/a2contracts/backend
+Environment=PYTHONUNBUFFERED=1
+# Beat's own log lines and its "LocalTime -> ..." banner are in UTC while
+# journalctl shows Eastern -- NOT a sign the Eastern pinning failed. The
+# schedule is evaluated through app.now() in CELERY_TIMEZONE (verified
+# 2026-09-16: route poll fired 10:10 EDT). The UTC stamps come from
+# Django, which sets the process's TZ to settings.TIME_ZONE ('UTC') on
+# startup and overrides any Environment=TZ= set here (tried, 2026-09-16);
+# the log line for a fire is the UTC instant, the schedule is Eastern.
+StateDirectory=a2contracts
+ExecStart=/usr/data/a2contracts/backend/.venv/bin/celery -A config beat -l info -s %S/a2contracts/celerybeat-schedule
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

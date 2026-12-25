@@ -1,0 +1,13 @@
+# Fires bi-inventory-daily-tasks.service once a day. See deploy/README.md.
+
+[Unit]
+Description=Daily trigger for BI Inventory maintenance tasks
+
+[Timer]
+OnCalendar=daily
+# If the box was off when a run was due, run once on next boot instead of
+# silently skipping that day's backup.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
