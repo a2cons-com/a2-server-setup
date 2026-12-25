@@ -188,14 +188,18 @@ step_data_folder() {
 }
 
 step_swap() {
-	say 'Swap (4 GB safety net)'
+	say "Swap (${SWAP_GB:-4} GB safety net; SWAP_GB=0 in server.conf for none)"
+	if [ "${SWAP_GB:-4}" = 0 ]; then info 'skipped'; return; fi
 	if swapon --show=NAME --noheadings | grep -q .; then info 'already on'; return; fi
-	fallocate -l 4G /swapfile
-	chmod 600 /swapfile
-	mkswap /swapfile >/dev/null
-	swapon /swapfile
-	grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >>/etc/fstab
-	info 'on'
+	# Some virtual servers don't allow a swap file: then go on without one.
+	if fallocate -l "${SWAP_GB:-4}G" /swapfile && chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile; then
+		grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >>/etc/fstab
+		info 'on'
+	else
+		swapoff /swapfile 2>/dev/null || true
+		rm -f /swapfile
+		warn 'this server does not allow a swap file; going on without one'
+	fi
 }
 
 step_user() {
