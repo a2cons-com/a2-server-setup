@@ -117,6 +117,12 @@ preflight() {
 	fi
 	grep -q '^repo1-cipher-pass=' "$SECRETS/pgbackrest.conf" || die 'pgbackrest.conf has no repo1-cipher-pass: copy home'"'"'s /etc/pgbackrest/pgbackrest.conf as it is'
 	info "server: $SERVER_NAME ($PUBLIC_IP), deploy user $DEPLOY_USER, SSH port $SSH_PORT, time zone $TIMEZONE"
+	if [ -n "${DNS_NAME:-}" ]; then
+		getent ahostsv4 "$DNS_NAME" | grep -q "^$PUBLIC_IP " || warn "$DNS_NAME does not resolve to $PUBLIC_IP (yet)"
+		info "a2-switch will point the sites at CNAME $DNS_NAME (its A and AAAA)"
+	else
+		info "a2-switch will point the sites at A $PUBLIC_IP (no IPv6: set DNS_NAME for that)"
+	fi
 }
 
 # --- setup steps ------------------------------------------------------------------
@@ -379,14 +385,18 @@ step_switch_tools() {
 	say 'a2-switch and the backup service (timers stay off on a standby)'
 	install -m 755 "$KIT/files/a2contracts/a2-switch" /usr/local/sbin/a2-switch
 	if [ ! -s /etc/a2-switch.conf ]; then
-		sed -e "s/^name = .*/name = $SERVER_NAME/" -e 's/^dns_type = .*/dns_type = A/' -e "s/^dns_target = .*/dns_target = $PUBLIC_IP/" \
+		# A host name with both A and AAAA (DNS_NAME) carries IPv6 too:
+		# a2-switch writes one record per name, so an A alone would drop it.
+		local dns_type=A dns_target=$PUBLIC_IP
+		if [ -n "${DNS_NAME:-}" ]; then dns_type=CNAME; dns_target=$DNS_NAME; fi
+		sed -e "s/^name = .*/name = $SERVER_NAME/" -e "s/^dns_type = .*/dns_type = $dns_type/" -e "s/^dns_target = .*/dns_target = $dns_target/" \
 			"$KIT/files/a2contracts/a2-switch.conf.example" >/etc/a2-switch.conf
 		chmod 600 /etc/a2-switch.conf
 	fi
 	install -m 644 "$KIT/files/a2contracts/pgbackrest/pgbackrest-backup@.service" "$KIT/files/a2contracts/pgbackrest/pgbackrest-full.timer" \
 		"$KIT/files/a2contracts/pgbackrest/pgbackrest-diff.timer" /etc/systemd/system/
 	systemctl daemon-reload
-	info "/etc/a2-switch.conf: name = $SERVER_NAME, dns A $PUBLIC_IP"
+	info "/etc/a2-switch.conf: $(sed -n -e 's/^name = /name /p' -e 's/^dns_type = /DNS /p' -e 's/^dns_target = //p' /etc/a2-switch.conf | paste -sd' ' -)"
 }
 
 step_units() {

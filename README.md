@@ -21,7 +21,7 @@ unless marked.
 
 | File | What |
 |---|---|
-| `server.conf` | **this server's own** settings: start from `secrets.example/server.conf` |
+| `server.conf` | **this server's own** settings: start from `secrets.example/server.conf` (`DNS_NAME` = its host name with A + AAAA, for IPv6) |
 | `a2contracts.env` | A2 Contracts' `backend/.env` from home, with **`SERVER_ROLE=standby`** |
 | `a2contracts-secrets/` | the files in home's `/usr/data/a2contracts/.secrets/` (APNs `.p8`, Firebase `.json`, VAPID `private_key.pem`) |
 | `bi-inventory.env` | BI Inventory's `backend/.env` from home, unchanged |
