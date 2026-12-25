@@ -1,1 +1,1 @@
-files from a2cons-contracts v1.13.0-57-gc25776fe and bi-inventory v1.6.0-28-gd328f59
+files from a2cons-contracts v1.13.0-59-gee4e867d and bi-inventory v1.6.0-29-ge4c9fd6

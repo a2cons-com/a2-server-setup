@@ -29,6 +29,7 @@ Everything is the same as on home unless marked.
 | `a2contracts-secrets/` | the files in home's `/usr/data/a2contracts/.secrets/` (APNs `.p8`, Firebase `.json`, VAPID `private_key.pem`) |
 | `bi-inventory.env` | BI Inventory's `backend/.env` from home, unchanged |
 | `bi-inventory-secrets/` | leave it out: BI's `.p8` comes from `a2contracts-secrets/`; only for a key file BI alone would have |
+| `a2contracts-worker.env` | `A2_WORKER_TOKEN=<token>`: this server's own heavy-job worker. Make the token on the primary (home), as the app user: `cd /usr/data/a2contracts/backend && .venv/bin/python manage.py create_worker_token <SERVER_NAME>` |
 | `pgbackrest.conf` | home's `/etc/pgbackrest/pgbackrest.conf`, byte for byte |
 | `cloudflare-a2cons.ini` | home's `/etc/letsencrypt/cloudflare-a2cons.ini` |
 | `cloudflare-busterinn.ini` | home's `/etc/letsencrypt/cloudflare-busterinn.ini` |
@@ -45,7 +46,8 @@ sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/a2cons-com/a2-serve
 It installs the packages (Postgres 18, pgBackRest, Redis, Apache, certbot,
 Python, Node, libvips, ffmpeg), makes the deploy user and folders, puts
 the `.env` and key files in place, makes Postgres the standby of home,
-gets the certificates (Cloudflare DNS, so it works while DNS points at
+starts its own heavy-job worker (it takes jobs from whichever server is
+primary, so home's today), gets the certificates (Cloudflare DNS, so it works while DNS points at
 home), sets up both Apache sites, `a2-switch` and the apps' services, and
 builds the HDR photo tool. It stops with a clear message if something is
 missing; fix it and run the same command again: done steps are skipped.

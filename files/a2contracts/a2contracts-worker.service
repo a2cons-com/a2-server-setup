@@ -1,0 +1,28 @@
+# systemd --user unit -- a heavy-job worker (estimating/worker_jobs.py,
+# `manage.py run_worker`; docs/file-storage-design.md section 5). Takes
+# photo (and later video, 3D, plan) jobs from the app over HTTPS with its
+# own token, runs libvips/ffmpeg here, uploads the results to the links
+# the job gives. Never opens the database or the app's storage.
+#
+# On the machine that does the heavy work (the home server first), with
+# its token from `manage.py create_worker_token <name>` on the app's
+# server, in ~/.config/a2contracts-worker.env (chmod 600):
+#   A2_WORKER_URL=https://contracts.a2cons.com
+#   A2_WORKER_TOKEN=a2w_...
+# Restarted by the deploy where installed, so it always runs the
+# release's processing code.
+
+[Unit]
+Description=A2 Contracts — heavy-job worker
+After=network-online.target
+
+[Service]
+WorkingDirectory=/usr/data/a2contracts/backend
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=%h/.config/a2contracts-worker.env
+ExecStart=/usr/data/a2contracts/backend/.venv/bin/python manage.py run_worker
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

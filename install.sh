@@ -424,6 +424,39 @@ step_units() {
 	info "BI Inventory: units installed; gunicorn and MCP stay off on a standby"
 }
 
+step_worker() {
+	say 'Heavy-job worker (photos, 3D, plan exports; HEAVY_JOBS=workers)'
+	local home dir env
+	home=$(getent passwd "$DEPLOY_USER" | cut -d: -f6)
+	dir="$home/.config/systemd/user"
+	env="$home/.config/a2contracts-worker.env"
+	if [ ! -s "$SECRETS/a2contracts-worker.env" ]; then
+		warn 'no worker: a2contracts-worker.env is not in the secrets folder. On the primary (home), as the app user:'
+		warn "  cd $A2/backend && .venv/bin/python manage.py create_worker_token $SERVER_NAME"
+		warn '  then put  A2_WORKER_TOKEN=<the token>  in a2contracts-worker.env in the secrets folder and run this again'
+		return
+	fi
+	grep -q '^A2_WORKER_TOKEN=.' "$SECRETS/a2contracts-worker.env" || die 'a2contracts-worker.env has no A2_WORKER_TOKEN=...'
+	install -d -o "$DEPLOY_USER" -g "$DEPLOY_USER" "$home/.config" "$dir"
+	{
+		grep -q '^A2_WORKER_URL=' "$SECRETS/a2contracts-worker.env" || echo 'A2_WORKER_URL=https://contracts.a2cons.com'
+		cat "$SECRETS/a2contracts-worker.env"
+	} >"$env"
+	chown "$DEPLOY_USER:$DEPLOY_USER" "$env"
+	chmod 600 "$env"
+	install -o "$DEPLOY_USER" -g "$DEPLOY_USER" -m 644 "$KIT/files/a2contracts/a2contracts-worker.service" "$dir/a2contracts-worker.service"
+	user_systemctl daemon-reload
+	user_systemctl enable a2contracts-worker >/dev/null 2>&1
+	# It connects to contracts.a2cons.com, so it works for whichever server
+	# is primary: home's jobs today, this server's after a switch.
+	if deployed; then
+		user_systemctl restart a2contracts-worker
+		info 'installed and running (it takes jobs from whichever server is primary)'
+	else
+		info 'installed; the deploy starts it'
+	fi
+}
+
 next_steps() {
 	local host="$PUBLIC_IP"
 	[ "$SSH_PORT" = 22 ] || host="$PUBLIC_IP:$SSH_PORT"
@@ -456,7 +489,9 @@ finish() {
 check() {
 	say 'Services'
 	local u bad=0
-	for u in a2contracts-gunicorn a2contracts-celery-worker a2contracts-celery-beat a2contracts-mcp; do
+	local units="a2contracts-gunicorn a2contracts-celery-worker a2contracts-celery-beat a2contracts-mcp"
+	if user_systemctl is-enabled --quiet a2contracts-worker 2>/dev/null; then units="$units a2contracts-worker"; else warn 'no heavy-job worker on this server (a2contracts-worker.env in the secrets folder, README)'; fi
+	for u in $units; do
 		if user_systemctl is-active --quiet "$u"; then info "$u: running"; else warn "$u: NOT running (journalctl --user -u $u -n 30, as $DEPLOY_USER)"; bad=1; fi
 	done
 	for u in a2contracts-daily-tasks.timer bi-inventory-hourly-tasks.timer bi-inventory-daily-tasks.timer; do
@@ -518,10 +553,18 @@ case "$MODE" in
 		step_switch_tools
 		step_units
 		step_ultrahdr
+		step_worker
 		next_steps
 		;;
-	finish) [ "$(id -u)" = 0 ] || die 'run it with sudo'; load_settings; finish ;;
-	check)  [ "$(id -u)" = 0 ] || die 'run it with sudo'; load_settings; check ;;
+	finish|check)
+		[ "$(id -u)" = 0 ] || die 'run it with sudo'
+		load_settings
+		if [ -s "$SECRETS/a2contracts-worker.env" ] && ! user_systemctl is-enabled --quiet a2contracts-worker 2>/dev/null; then
+			fetch_files
+			step_worker
+		fi
+		if [ "$MODE" = finish ]; then finish; else check; fi
+		;;
 	*) usage ;;
 esac
 exit 0

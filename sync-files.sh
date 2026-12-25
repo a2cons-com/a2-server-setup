@@ -13,7 +13,7 @@ BI_SRC=../bi-inventory/deploy
 mkdir -p files/a2contracts/pgbackrest files/bi-inventory
 for f in a2-switch a2-switch.conf.example apache-a2contracts.conf.example \
 	a2contracts-gunicorn.service a2contracts-celery-worker.service a2contracts-celery-beat.service \
-	a2contracts-mcp.service a2contracts-daily-tasks.service a2contracts-daily-tasks.timer daily-tasks.sh; do
+	a2contracts-mcp.service a2contracts-worker.service a2contracts-daily-tasks.service a2contracts-daily-tasks.timer daily-tasks.sh; do
 	cp "$A2_SRC/$f" "files/a2contracts/$f"
 done
 for f in 'pgbackrest-backup@.service' pgbackrest-full.timer pgbackrest-diff.timer pgbackrest.conf.example; do
